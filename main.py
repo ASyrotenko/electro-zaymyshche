@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from html.parser import HTMLParser
 
 
 # ============================================================
@@ -511,10 +512,167 @@ def fetch_json(url):
         return response.status, body
 
 
+
+
+class ScheduleTextParser(HTMLParser):
+    """Перетворює HTML сторінки контрольного джерела на читабельний текст."""
+
+    BLOCK_TAGS = {
+        "br", "p", "div", "li", "ul", "ol", "h1", "h2", "h3",
+        "h4", "section", "article", "tr", "td"
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag.lower() in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def get_text(self):
+        return re.sub(r"[ \t]+", " ", "".join(self.parts)).strip()
+
+
+def parse_secondary_schedule(date_string):
+    """
+    Читає графік черги 4.1 із незалежної сторінки energy.ks.ua.
+    Сторінка публікує графіки за даними ДТЕК і зазначає дату графіка.
+    """
+    url = "https://energy.ks.ua/map/kyiv_obl/"
+
+    request = Request(
+        url=url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
+
+    with urlopen(request, timeout=30) as response:
+        if response.status != 200:
+            raise RuntimeError(
+                f"Контрольне джерело повернуло HTTP {response.status}."
+            )
+        html = response.read().decode("utf-8", errors="replace")
+
+    parser = ScheduleTextParser()
+    parser.feed(html)
+    page_text = parser.get_text()
+
+    expected_date = datetime.strptime(
+        date_string, "%Y-%m-%d"
+    ).strftime("%d.%m.%Y")
+
+    date_marker = (
+        f"Графік відключень світла у Київській області "
+        f"на сьогодні, {expected_date}"
+    )
+
+    if date_marker not in page_text:
+        raise RuntimeError(
+            "Контрольне джерело не підтверджує потрібну дату "
+            f"{expected_date}."
+        )
+
+    row_patterns = [
+        r"Групи\s+4\.1\s*,\s*4\.2\s*:\s*без світла\s*"
+        r"((?:\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2}"
+        r"(?:\s*,\s*)?)+)",
+        r"Група\s+4\.1\s*:\s*без світла\s*"
+        r"((?:\d{2}:\d{2}\s*[–-]\s*\d{2}:\d{2}"
+        r"(?:\s*,\s*)?)+)",
+    ]
+
+    outage_text = None
+    for pattern in row_patterns:
+        match = re.search(pattern, page_text, flags=re.IGNORECASE)
+        if match:
+            outage_text = match.group(1)
+            break
+
+    if not outage_text:
+        raise RuntimeError(
+            "На контрольній сторінці не знайдено графік черги 4.1."
+        )
+
+    ranges = re.findall(
+        r"(\d{2}):(\d{2})\s*[–-]\s*(\d{2}):(\d{2})",
+        outage_text,
+    )
+
+    if not ranges:
+        raise RuntimeError(
+            "Не вдалося розібрати інтервали черги 4.1 "
+            "на контрольній сторінці."
+        )
+
+    half_hours = [False] * 48
+
+    for sh, sm, eh, em in ranges:
+        start = int(sh) * 60 + int(sm)
+        end = int(eh) * 60 + int(em)
+
+        if (
+            start < 0 or end > 1440 or end <= start
+            or start % 30 or end % 30
+        ):
+            raise RuntimeError(
+                f"Некоректний інтервал на контрольній сторінці: "
+                f"{sh}:{sm}–{eh}:{em}."
+            )
+
+        for slot in range(start // 30, end // 30):
+            if half_hours[slot]:
+                raise RuntimeError(
+                    "Контрольна сторінка містить інтервали, "
+                    "що перетинаються."
+                )
+            half_hours[slot] = True
+
+    schedule = {}
+    for hour in range(24):
+        first = half_hours[hour * 2]
+        second = half_hours[hour * 2 + 1]
+
+        if first and second:
+            status = "no"
+        elif first:
+            status = "first"
+        elif second:
+            status = "second"
+        else:
+            status = "yes"
+
+        schedule[str(hour + 1)] = status
+
+    print(
+        "Контрольне джерело energy.ks.ua: "
+        f"дата={expected_date}; "
+        f"інтервали={outage_text.strip()}"
+    )
+
+    return normalize_schedule(schedule)
+
+
 def get_fact_from_mirror():
     """
-    Резервне джерело. Резервні (fallback) або застарілі дані
-    не використовуємо, щоб бот не розіслав неправильний графік.
+    Отримує дані JSON-дзеркала. Позначку fallback не ігноруємо:
+    такі дані можна прийняти лише після збігу з контрольним джерелом.
     """
     mirror_url = (
         "https://raw.githubusercontent.com/"
@@ -522,7 +680,7 @@ def get_fact_from_mirror():
         "data/kyiv-region.json"
     )
 
-    print("Спроба отримати графік із резервного JSON-дзеркала...")
+    print("Спроба отримати графік із JSON-дзеркала...")
 
     status, body = fetch_json(mirror_url)
 
@@ -538,36 +696,6 @@ def get_fact_from_mirror():
             "JSON-дзеркало повідомляє про помилку останнього оновлення."
         )
 
-    if payload.get("meta", {}).get("fallback") is not False:
-        attention = payload.get("attention", {}).get("text")
-        raise RuntimeError(
-            "JSON-дзеркало зараз містить резервні дані; "
-            f"їх не використовуємо. Повідомлення: {attention!r}"
-        )
-
-    status_info = payload.get("lastUpdateStatus", {})
-    checked_at = status_info.get("at")
-
-    if not checked_at:
-        raise RuntimeError(
-            "У JSON-дзеркалі відсутній час останньої перевірки."
-        )
-
-    checked_time = datetime.fromisoformat(
-        checked_at.replace("Z", "+00:00")
-    )
-    age_seconds = (
-        datetime.now(checked_time.tzinfo) - checked_time
-    ).total_seconds()
-
-    if age_seconds < -300 or age_seconds > 2 * 60 * 60:
-        raise RuntimeError(
-            "Остання перевірка JSON-дзеркала застаріла або має "
-            f"некоректний час: {checked_at}."
-        )
-
-    last_updated = payload.get("lastUpdated")
-
     fact = payload.get("fact")
 
     if not isinstance(fact, dict):
@@ -575,19 +703,22 @@ def get_fact_from_mirror():
             "У JSON-дзеркалі відсутній об'єкт fact."
         )
 
+    fallback = payload.get("meta", {}).get("fallback")
     print(
         "JSON-дзеркало: "
-        f"lastUpdated={last_updated}; "
-        f"fallback={payload.get('meta', {}).get('fallback')}"
+        f"lastUpdated={payload.get('lastUpdated')}; "
+        f"fallback={fallback}; "
+        f"attention={payload.get('attention', {}).get('text')}"
     )
 
-    return fact
+    return fact, fallback
 
 
 def get_dtek_schedule():
     print("Отримання графіка ДТЕК...")
 
     fact = None
+    source = None
 
     # Основне джерело — HTML офіційного сайту ДТЕК.
     try:
@@ -599,6 +730,7 @@ def get_dtek_schedule():
             )
 
         fact = extract_fact_from_html(html)
+        source = "official"
         print("Графік успішно отримано безпосередньо із сайту ДТЕК.")
 
     except Exception as error:
@@ -607,10 +739,11 @@ def get_dtek_schedule():
             f"{type(error).__name__}: {error}"
         )
 
-    # Резервне джерело використовуємо лише якщо воно підтверджує,
-    # що дані не є fallback-копією та були оновлені нещодавно.
+    fallback = False
+
     if fact is None:
-        fact = get_fact_from_mirror()
+        fact, fallback = get_fact_from_mirror()
+        source = "mirror"
 
     if not isinstance(fact.get("data"), dict):
         raise RuntimeError(
@@ -637,6 +770,7 @@ def get_dtek_schedule():
             f"графік={today_day}, сьогодні={now_day}."
         )
 
+    today_date = today_day.strftime("%Y-%m-%d")
     today_key = str(int(today_timestamp))
     tomorrow_day = today_day + timedelta(days=1)
     tomorrow_timestamp = int(
@@ -667,6 +801,39 @@ def get_dtek_schedule():
         raise RuntimeError(
             f"У графіку на {today_day} немає черги {TARGET_GROUP_ID}."
         )
+
+    normalized_today = normalize_schedule(today)
+
+    # Якщо ДТЕК недоступний, незалежно перевіряємо графік
+    # за сторінкою energy.ks.ua. Fallback дозволено лише за збігу.
+    if source == "mirror":
+        try:
+            secondary_today = parse_secondary_schedule(today_date)
+        except Exception as error:
+            raise RuntimeError(
+                "Не вдалося перевірити графік JSON-дзеркала "
+                "за контрольним джерелом energy.ks.ua: "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+        if normalized_today != secondary_today:
+            raise RuntimeError(
+                "Графіки не збігаються. "
+                "JSON-дзеркало не буде використано. "
+                f"Дані дзеркала: {normalized_today}; "
+                f"контрольне джерело: {secondary_today}."
+            )
+
+        print(
+            "ПЕРЕВІРКУ ПРОЙДЕНО: графік JSON-дзеркала "
+            "збігається з energy.ks.ua."
+        )
+
+        if fallback:
+            print(
+                "Увага: JSON-дзеркало має fallback=true, "
+                "але його графік підтверджено контрольним джерелом."
+            )
 
     print(f"Графік на сьогодні для {TARGET_GROUP_ID}: {today}")
     print(f"Графік на завтра для {TARGET_GROUP_ID}: {tomorrow}")
