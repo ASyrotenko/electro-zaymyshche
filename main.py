@@ -1,18 +1,13 @@
-import asyncio
 import json
 import os
+import re
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-
-from curl_cffi.requests import AsyncSession
-from dtek_client import DtekClient
-from dtek_client.browser_auth import get_cleared_cookies
-from dtek_client.exceptions import DtekDataError
 
 
 # ============================================================
@@ -123,8 +118,11 @@ def normalize_schedule(raw_schedule):
 
         normalized[str(hour_number)] = status_code
 
-    if not normalized:
-        return None
+    if len(normalized) != 24:
+        raise ValueError(
+            "Графік неповний або містить невідомі статуси: "
+            f"отримано {len(normalized)} із 24 годин."
+        )
 
     return dict(
         sorted(
@@ -472,115 +470,201 @@ def save_state(snapshot):
 # ОТРИМАННЯ ГРАФІКА ДТЕК САМЕ ДЛЯ GPV4.1
 # ============================================================
 
-async def get_dtek_schedule():
-    print("Підключення до ДТЕК...")
+def extract_fact_from_html(html):
+    """
+    Витягує JSON-об'єкт із присвоєння DisconSchedule.fact у HTML ДТЕК.
+    Не виконує JavaScript і не потребує браузера.
+    """
+    match = re.search(r"DisconSchedule\.fact\s*=\s*", html)
 
-    cookies, csrf_token = await get_cleared_cookies(
-        SCHEDULE_URL
+    if not match:
+        raise ValueError("У HTML не знайдено DisconSchedule.fact.")
+
+    fact, _ = json.JSONDecoder().raw_decode(html, match.end())
+
+    if not isinstance(fact, dict):
+        raise ValueError("DisconSchedule.fact має невідомий формат.")
+
+    return fact
+
+
+def fetch_json(url):
+    request = Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+            "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
+        },
     )
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": (
-            "application/json, text/javascript, "
-            "*/*; q=0.01"
-        ),
-        "Accept-Language": "uk,en;q=0.9",
-        "Origin": BASE_URL,
-        "Referer": SCHEDULE_URL,
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": (
-            "application/x-www-form-urlencoded; charset=UTF-8"
-        ),
-    }
+    with urlopen(request, timeout=30) as response:
+        body = response.read().decode("utf-8", errors="replace")
+        return response.status, body
 
-    if csrf_token:
-        headers["X-CSRF-Token"] = csrf_token
 
-    session = AsyncSession(
-        timeout=20.0,
-        headers=headers,
-        cookies=cookies,
-        impersonate="chrome120",
+def get_fact_from_mirror():
+    """
+    Резервне джерело. Резервні (fallback) або застарілі дані
+    не використовуємо, щоб бот не розіслав неправильний графік.
+    """
+    mirror_url = (
+        "https://raw.githubusercontent.com/"
+        "uapowerguardkit/outage-data-ua/main/"
+        "data/kyiv-region.json"
     )
 
-    async with DtekClient(
-        "krem",
-        ajax_url=AJAX_URL,
-        session=session,
-    ) as client:
+    print("Спроба отримати графік із резервного JSON-дзеркала...")
 
-        print("Отримання інформації про будинок...")
+    status, body = fetch_json(mirror_url)
 
-        try:
-            response = await client.get_home_num(
-                city=CITY,
-                street=STREET,
+    if status != 200:
+        raise RuntimeError(
+            f"JSON-дзеркало повернуло HTTP {status}."
+        )
+
+    payload = json.loads(body)
+
+    if payload.get("lastUpdateStatus", {}).get("ok") is not True:
+        raise RuntimeError(
+            "JSON-дзеркало повідомляє про помилку останнього оновлення."
+        )
+
+    if payload.get("meta", {}).get("fallback") is not False:
+        attention = payload.get("attention", {}).get("text")
+        raise RuntimeError(
+            "JSON-дзеркало зараз містить резервні дані; "
+            f"їх не використовуємо. Повідомлення: {attention!r}"
+        )
+
+    last_updated = payload.get("lastUpdated")
+
+    if not last_updated:
+        raise RuntimeError(
+            "У JSON-дзеркалі відсутній час останнього оновлення."
+        )
+
+    updated_at = datetime.fromisoformat(
+        last_updated.replace("Z", "+00:00")
+    )
+    age_seconds = (
+        datetime.now(updated_at.tzinfo) - updated_at
+    ).total_seconds()
+
+    if age_seconds < -300 or age_seconds > 6 * 60 * 60:
+        raise RuntimeError(
+            "Дані JSON-дзеркала застарілі або мають некоректний час: "
+            f"{last_updated}."
+        )
+
+    fact = payload.get("fact")
+
+    if not isinstance(fact, dict):
+        raise RuntimeError(
+            "У JSON-дзеркалі відсутній об'єкт fact."
+        )
+
+    print(
+        "JSON-дзеркало: "
+        f"lastUpdated={last_updated}; "
+        f"fallback={payload.get('meta', {}).get('fallback')}"
+    )
+
+    return fact
+
+
+def get_dtek_schedule():
+    print("Отримання графіка ДТЕК...")
+
+    fact = None
+
+    # Основне джерело — HTML офіційного сайту ДТЕК.
+    try:
+        status, html = fetch_json(SCHEDULE_URL)
+
+        if status != 200:
+            raise RuntimeError(
+                f"Сторінка ДТЕК повернула HTTP {status}."
             )
 
-            house = response.houses.get(HOUSE)
+        fact = extract_fact_from_html(html)
+        print("Графік успішно отримано безпосередньо із сайту ДТЕК.")
 
-            if house is None:
-                raise RuntimeError(
-                    f"Будинок {HOUSE} не знайдено у відповіді ДТЕК."
-                )
+    except Exception as error:
+        print(
+            "Не вдалося отримати графік безпосередньо із сайту ДТЕК: "
+            f"{type(error).__name__}: {error}"
+        )
 
-            group_ids = house.group_ids or []
+    # Резервне джерело використовуємо лише якщо воно підтверджує,
+    # що дані не є fallback-копією та були оновлені нещодавно.
+    if fact is None:
+        fact = get_fact_from_mirror()
 
-            print(f"Черги будинку: {group_ids}")
-            print(f"Обрана черга: {TARGET_GROUP_ID}")
+    if not isinstance(fact.get("data"), dict):
+        raise RuntimeError(
+            "У fact відсутнє коректне поле data."
+        )
 
-            if TARGET_GROUP_ID not in group_ids:
-                raise RuntimeError(
-                    f"Черга {TARGET_GROUP_ID} відсутня "
-                    f"у списку черг будинку: {group_ids}"
-                )
+    today_timestamp = fact.get("today")
 
-            if response.fact is None:
-                raise RuntimeError(
-                    "ДТЕК не повернув фактичний графік (fact)."
-                )
+    if not isinstance(today_timestamp, (int, float)):
+        raise RuntimeError(
+            "У fact відсутній коректний timestamp поля today."
+        )
 
-            fact = response.fact
+    today_day = datetime.fromtimestamp(
+        int(today_timestamp),
+        KYIV_TZ,
+    ).date()
 
-            print("Отримання графіка на сьогодні...")
+    now_day = datetime.now(KYIV_TZ).date()
 
-            today = fact.get_group_today(TARGET_GROUP_ID)
+    if today_day != now_day:
+        raise RuntimeError(
+            "Дата графіка ДТЕК не збігається з поточною датою Києва: "
+            f"графік={today_day}, сьогодні={now_day}."
+        )
 
-            print("Отримання графіка на завтра...")
+    today_key = str(int(today_timestamp))
+    tomorrow_day = today_day + timedelta(days=1)
+    tomorrow_timestamp = int(
+        datetime.combine(
+            tomorrow_day,
+            time.min,
+            tzinfo=KYIV_TZ,
+        ).timestamp()
+    )
+    tomorrow_key = str(tomorrow_timestamp)
 
-            tomorrow_timestamp = fact.today_ts + 86400
+    today_groups = fact["data"].get(today_key, {})
+    tomorrow_groups = fact["data"].get(tomorrow_key, {})
 
-            tomorrow = fact.get_group_day(
-                tomorrow_timestamp,
-                TARGET_GROUP_ID,
-            )
+    if not isinstance(today_groups, dict):
+        raise RuntimeError(
+            f"Некоректні дані графіка на {today_day}."
+        )
 
-            print(
-                f"Графік на сьогодні для {TARGET_GROUP_ID}: "
-                f"{object_to_dict(today)}"
-            )
+    today = today_groups.get(TARGET_GROUP_ID)
+    tomorrow = (
+        tomorrow_groups.get(TARGET_GROUP_ID)
+        if isinstance(tomorrow_groups, dict)
+        else None
+    )
 
-            print(
-                f"Графік на завтра для {TARGET_GROUP_ID}: "
-                f"{object_to_dict(tomorrow)}"
-            )
+    if today is None:
+        raise RuntimeError(
+            f"У графіку на {today_day} немає черги {TARGET_GROUP_ID}."
+        )
 
-            return today, tomorrow
+    print(f"Графік на сьогодні для {TARGET_GROUP_ID}: {today}")
+    print(f"Графік на завтра для {TARGET_GROUP_ID}: {tomorrow}")
 
-        except DtekDataError as error:
-            print("ПОМИЛКА ДТЕК AJAX")
-            print(f"Тип помилки: {type(error).__name__}")
-            print(f"Повідомлення: {error}")
-            print(
-                "Відповідь сервера:",
-                getattr(error, "raw", None),
-            )
-            raise
+    return today, tomorrow
 
 
 # ============================================================
@@ -613,7 +697,7 @@ async def main():
     print(f"Час: {now.strftime('%H:%M:%S')}")
     print("=" * 50)
 
-    today_raw, tomorrow_raw = await get_dtek_schedule()
+    today_raw, tomorrow_raw = get_dtek_schedule()
 
     today = normalize_schedule(today_raw)
     tomorrow = normalize_schedule(tomorrow_raw)
@@ -701,4 +785,4 @@ async def main():
 # ============================================================
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
