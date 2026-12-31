@@ -3,6 +3,11 @@ name: DTEK Electricity Monitor
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "state.json"
   schedule:
     - cron: "17,47 * * * *"
 
