@@ -1,2 +1,2 @@
-dtek-blackout-client==0.1.12
+dtek-blackout-client==0.2.1
 playwright
