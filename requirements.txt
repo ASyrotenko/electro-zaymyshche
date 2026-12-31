@@ -1,2 +1,1 @@
-dtek-blackout-client[browser]==0.2.1
-curl_cffi
+# Проєкт використовує лише стандартну бібліотеку Python.
