@@ -111,6 +111,7 @@ def normalize_schedule(raw_schedule):
             "NO",
             "FIRST",
             "SECOND",
+            "MAYBE",
             "MFIRST",
             "MSECOND",
         ):
@@ -172,6 +173,9 @@ def get_schedule_intervals(schedule):
 
         elif status == "NO":
             statuses = ["NO", "NO"]
+
+        elif status == "MAYBE":
+            statuses = ["MAYBE", "MAYBE"]
 
         elif status == "FIRST":
             statuses = ["NO", "YES"]
@@ -541,25 +545,28 @@ def get_fact_from_mirror():
             f"їх не використовуємо. Повідомлення: {attention!r}"
         )
 
-    last_updated = payload.get("lastUpdated")
+    status_info = payload.get("lastUpdateStatus", {})
+    checked_at = status_info.get("at")
 
-    if not last_updated:
+    if not checked_at:
         raise RuntimeError(
-            "У JSON-дзеркалі відсутній час останнього оновлення."
+            "У JSON-дзеркалі відсутній час останньої перевірки."
         )
 
-    updated_at = datetime.fromisoformat(
-        last_updated.replace("Z", "+00:00")
+    checked_time = datetime.fromisoformat(
+        checked_at.replace("Z", "+00:00")
     )
     age_seconds = (
-        datetime.now(updated_at.tzinfo) - updated_at
+        datetime.now(checked_time.tzinfo) - checked_time
     ).total_seconds()
 
-    if age_seconds < -300 or age_seconds > 6 * 60 * 60:
+    if age_seconds < -300 or age_seconds > 2 * 60 * 60:
         raise RuntimeError(
-            "Дані JSON-дзеркала застарілі або мають некоректний час: "
-            f"{last_updated}."
+            "Остання перевірка JSON-дзеркала застаріла або має "
+            f"некоректний час: {checked_at}."
         )
+
+    last_updated = payload.get("lastUpdated")
 
     fact = payload.get("fact")
 
